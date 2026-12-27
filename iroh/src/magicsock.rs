@@ -2904,10 +2904,10 @@ impl Actor {
         }
         if self.msock.relay_map.is_empty() {
             debug!("skipping net_report, empty RelayMap");
-            self.msg_sender
-                .send(ActorMessage::NetReport(Ok(None), why))
-                .await
-                .ok();
+            // Handle the empty report here, as `handle_actor_message` would. Sending it
+            // to our own inbox would deadlock when the inbox is full: we are its only reader.
+            self.handle_net_report_report(None).await;
+            self.finalize_direct_addrs_update(why);
             return;
         }
 
@@ -4574,6 +4574,57 @@ mod tests {
             .magic_sock()
             .add_node_addr(addr, node_map::Source::App)?;
         assert_eq!(stack.endpoint.magic_sock().node_map.node_count(), 3);
+
+        Ok(())
+    }
+
+    /// Regression test: the actor must keep reading its inbox through a direct address
+    /// update while that inbox is full.
+    ///
+    /// Without relays, the actor answered a direct address update by sending the empty
+    /// net_report result into its own inbox and awaiting room there. The actor is the
+    /// only reader of that inbox, so with a full inbox it waited forever. Every ping
+    /// expiry task then waits forever too, holding its task and its sent-ping entry.
+    ///
+    /// The current-thread runtime fills the inbox before the actor runs again. The actor
+    /// then picks one of the two ready branches at random, so each round would hang with
+    /// a chance of about one half.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_actor_reads_full_inbox_during_direct_addr_update() -> Result<()> {
+        let stack = MagicStack::new(RelayMode::Disabled).await?;
+        let msock = stack.endpoint.magic_sock();
+        let capacity = msock.actor_sender.max_capacity();
+
+        for round in 0..32 {
+            // Let any running update finish, so that `re_stun` starts a new one.
+            time::timeout(Duration::from_secs(5), async {
+                while msock.direct_addr_update_state.is_running() {
+                    time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .with_context(|| format!("round {round}: direct addr update never finished"))?;
+
+            // No await until `re_stun`: the actor cannot run in between.
+            while msock
+                .actor_sender
+                .try_send(ActorMessage::EndpointPingExpired(
+                    usize::MAX,
+                    stun_rs::TransactionId::default(),
+                ))
+                .is_ok()
+            {}
+            msock.re_stun("test");
+
+            time::timeout(Duration::from_secs(5), async {
+                while msock.actor_sender.capacity() < capacity {
+                    time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .with_context(|| format!("round {round}: actor stopped reading its inbox"))?;
+        }
 
         Ok(())
     }
